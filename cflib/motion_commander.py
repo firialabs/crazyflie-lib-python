@@ -75,9 +75,13 @@ class MotionCommander:
 
         self._is_flying = False
         # self._thread = None
-        self.setpoint_tracker = SetpointTracker(commander)
+        self.setpoint_tracker = SetpointTracker(commander, self._height_ceiling)
         self.enforce_limits = True
         self._t_reset = 0
+
+    def _height_ceiling(self):
+        # The highest height target allowed, or None when limits are off.
+        return self.MAX_HEIGHT if self.enforce_limits else None
 
     def _clamp(self, value, max_value):
         if self.enforce_limits and abs(value) > max_value:
@@ -171,11 +175,14 @@ class MotionCommander:
         :return:
         """
         if self._is_flying:
-            # self.down(self._thread.get_height(), velocity)
-            self.down(self.setpoint_tracker.get_height(), velocity)
-
-            # self._thread.stop()
-            # self._thread = None
+            # Descend the whole height, not one move's worth: a move stops
+            # short at MAX_HEIGHT, and the motors stop when this returns.
+            height = self.setpoint_tracker.get_height()
+            velocity = abs(self._clamp(velocity, self.MAX_VELOCITY))
+            if height > 0 and velocity:
+                self.start_linear_motion(0.0, 0.0, -velocity)
+                self.setpoint_tracker.poll_for(height / velocity)
+                self.stop()
 
             self.commander.send_stop_setpoint()
             # Stop using low level setpoints and hand responsibility over to the high level commander to
@@ -338,7 +345,17 @@ class MotionCommander:
         distance = math.sqrt(distance_x_m * distance_x_m +
                              distance_y_m * distance_y_m +
                              distance_z_m * distance_z_m)
-        distance = self._clamp(distance, self.MAX_DISTANCE)
+        if not distance:
+            return
+        limited = self._clamp(distance, self.MAX_DISTANCE)
+        if limited != distance:
+            # Shorten the move along its own line, so it flies at most
+            # MAX_DISTANCE at any speed.
+            scale = limited / distance
+            distance_x_m *= scale
+            distance_y_m *= scale
+            distance_z_m *= scale
+            distance = limited
         velocity = self._clamp(velocity, self.MAX_VELOCITY)
         flight_time = distance / velocity
 
@@ -502,8 +519,12 @@ class SetpointTracker():   # Firia Labs
     """
     ABS_Z_INDEX = 3
 
-    def __init__(self, commander):
+    def __init__(self, commander, ceiling=None):
+        """ceiling: a function returning the highest height target (meters),
+           or None for no limit. While it gives a ceiling, the height target
+           also stays at or above the ground (0)."""
         self.commander = commander
+        self._ceiling = ceiling
         self.reset()
 
     def reset(self):
@@ -552,7 +573,14 @@ class SetpointTracker():   # Firia Labs
     def _current_z(self):
         # What should the new absolute Z value be, based on velocity and time since last update?
         now = time.ticks_ms()
-        return self._z_base + self._z_velocity * time.ticks_diff(now, self._z_base_time) / 1000
+        z = self._z_base + self._z_velocity * time.ticks_diff(now, self._z_base_time) / 1000
+        ceiling = self._ceiling() if self._ceiling else None
+        if ceiling is not None:
+            if z > ceiling:
+                z = ceiling
+            elif z < 0.0:
+                z = 0.0
+        return z
 
 
 
